@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Overlap Matrix</title>
+<style id="css"></style></head><body>
+<h1>Overlap Matrix <small>&ndash; who shares what</small></h1>
+<div class="sub">Load any table of items (requirements, tests, defects, risks&hellip;) where one column lists one or more categories (team, component, owner&hellip;). Runs entirely in your browser &ndash; nothing is uploaded.</div>
+
+<div class="bar">
+ <label>Data file (.xlsx / .csv): <input type="file" id="file" accept=".xlsx,.csv,.txt"></label>
+ <label>Sheet: <select id="sheet" disabled></select></label>
+ <span id="status"></span>
+</div>
+<div class="bar" id="cfg" hidden>
+ <label>Item ID column: <select id="cid"></select></label>
+ <label>Category column: <select id="ccat"></select></label>
+ <label>Separator: <select id="sep">
+   <option value="auto">Auto (newline ; | ,)</option><option value="nl">New line</option><option value="comma">Comma</option>
+   <option value="semi">Semicolon</option><option value="slash">Slash</option><option value="pipe">Pipe</option><option value="custom">Custom&hellip;</option></select>
+   <input id="sepc" size="4" placeholder="text" hidden></label>
+ <label>Label for categories: <input id="lbl" value="Category" size="12"></label>
+ <label><input type="checkbox" id="fold" checked> Ignore case / extra spaces</label>
+</div>
+<div class="bar" id="flt" hidden>
+ <label>Filters: <select id="addf"></select></label>
+ <span class="hint">Only items whose value is ticked are counted.</span>
+ <div id="fchips"></div>
+</div>
+<div class="bar" id="vw" hidden>
+ <label>Focus: <select id="sel"></select></label>
+ <label>Show: <select id="mode"><option value="count">Counts</option><option value="pct">% of row's items</option></select></label>
+ <button id="bcsv">Export CSV</button><button id="bxlsx">Export Excel</button><button id="bhtml">Export HTML report</button>
+</div>
+
+<div id="summary"></div>
+<div class="wrap" id="out"></div>
+<div id="detail" hidden></div>
+<details id="qa" hidden><summary>Data quality checks</summary><div id="qabody"></div></details>
+<div class="note"><b>How to read:</b> the yellow diagonal = items allocated to that category <i>only</i>; any other cell (row, column) = items allocated to <i>both</i>; <b>Total</b> = all items allocated to the row's category. <b>Click any cell</b> to list the item IDs behind the number.</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const CSS=`
+[hidden]{display:none!important}body{font-family:Segoe UI,Arial,sans-serif;margin:20px;color:#1f2328}
+h1{font-size:22px;margin:0 0 4px}h1 small{font-weight:400;color:#57606a;font-size:15px}.sub{color:#57606a;font-size:13px;margin-bottom:14px;max-width:900px}
+.bar{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:10px;padding:10px;background:#f3f5f8;border-radius:6px}
+select,button,input{font-size:14px;padding:4px 8px}button{cursor:pointer}.hint{font-size:12px;color:#57606a}
+#status{font-size:13px;color:#0a5}#status.err{color:#c00}
+#fchips{display:flex;gap:10px;flex-wrap:wrap;width:100%}
+fieldset{border:1px solid #c5ccd6;border-radius:6px;background:#fff;font-size:13px;max-width:420px;max-height:150px;overflow:auto}
+fieldset label{display:inline-block;margin-right:10px;white-space:nowrap}fieldset legend{font-weight:600}fieldset a{color:#0969da;cursor:pointer;margin-left:6px;font-weight:400}
+#summary{margin:12px 0;font-size:14px}.wrap{overflow:auto;max-height:70vh;margin-bottom:10px}
+table.m{border-collapse:separate;border-spacing:0;font-size:13px;border:1px solid #d0d7de;border-radius:8px;overflow:hidden}
+table.m th,table.m td{padding:6px 11px;text-align:center;border-bottom:1px solid #eaeef2;border-right:1px solid #eaeef2;min-width:38px}
+table.m thead th{background:#0969da;color:#fff;position:sticky;top:0;z-index:2}
+table.m th.r{text-align:left;background:#f6f8fa;color:#1f2328;position:sticky;left:0;z-index:1}table.m thead th.r{background:#0969da;color:#fff;z-index:3}
+table.m th.x{background:#054da7!important;color:#fff!important}
+td.d{background:#fff3bf;font-weight:700}td.z{color:#c0c6cc}td.tot,th.tot{background:#1f2328!important;color:#fff!important;font-weight:700}
+td[data-a]{cursor:pointer}td[data-a]:hover{outline:2px solid #0969da;outline-offset:-2px}
+#detail{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;margin:10px 0;background:#fafbfc;max-width:900px}
+#detail .ids{max-height:180px;overflow:auto;font-family:Consolas,monospace;font-size:12px;background:#fff;border:1px solid #e1e4e8;padding:6px;margin:6px 0;line-height:1.6}
+details{margin:10px 0;font-size:13px}details summary{cursor:pointer;font-weight:600}.warn{color:#9a6700}
+.note{font-size:12px;color:#57606a;margin-top:10px;max-width:900px;line-height:1.5}
+.cards{display:flex;gap:14px;margin-bottom:22px}.card{border:1px solid #d0d7de;border-radius:8px;padding:12px 20px;min-width:140px;box-shadow:0 1px 2px #0001}
+.card b{display:block;font-size:28px;color:#0969da}.card span{font-size:12px;color:#57606a;text-transform:uppercase;letter-spacing:.04em}
+.meta{color:#57606a;font-size:13px;margin-bottom:18px}@media print{body{margin:10px}.bar{display:none}}`;
+$('css').textContent=CSS;
+
+/* ---------- zip / xlsx reading ---------- */
+async function inflate(u8){const ds=new DecompressionStream('deflate-raw');const w=ds.writable.getWriter();w.write(u8);w.close();return new Uint8Array(await new Response(ds.readable).arrayBuffer());}
+async function unzip(buf){
+ const v=new DataView(buf),u8=new Uint8Array(buf);let e=u8.length-22;
+ while(e>=0&&v.getUint32(e,true)!==0x06054b50)e--;
+ if(e<0)throw new Error('Not a valid xlsx file');
+ const n=v.getUint16(e+10,true);let p=v.getUint32(e+16,true);const files={};
+ for(let i=0;i<n;i++){
+  const method=v.getUint16(p+10,true),csz=v.getUint32(p+20,true),nl=v.getUint16(p+28,true),xl=v.getUint16(p+30,true),cl=v.getUint16(p+32,true),off=v.getUint32(p+42,true);
+  const name=new TextDecoder().decode(u8.subarray(p+46,p+46+nl));
+  const lnl=v.getUint16(off+26,true),lxl=v.getUint16(off+28,true),ds=off+30+lnl+lxl;
+  files[name]={method,data:u8.subarray(ds,ds+csz)};p+=46+nl+xl+cl;}
+ return async name=>{const f=files[name];if(!f)return null;const d=f.method===0?f.data:await inflate(f.data);return new TextDecoder().decode(d);};
+}
+const parseXml=s=>new DOMParser().parseFromString(s,'application/xml');
+const colIdx=ref=>{let n=0;for(const ch of ref.replace(/\d/g,''))n=n*26+ch.charCodeAt(0)-64;return n-1;};
+const colName=i=>{let s='';i++;while(i>0){const r=(i-1)%26;s=String.fromCharCode(65+r)+s;i=Math.floor((i-1)/26);}return s;};
+function parseSheet(xml,strs){
+ const out=[];
+ for(const r of parseXml(xml).getElementsByTagName('row')){
+  const arr=[];
+  for(const c of r.getElementsByTagName('c')){
+   const vn=c.getElementsByTagName('v')[0];let v=vn?vn.textContent:'';const t=c.getAttribute('t');
+   if(t==='s')v=strs[+v];else if(t==='inlineStr')v=[...c.getElementsByTagName('t')].map(x=>x.textContent).join('');
+   arr[colIdx(c.getAttribute('r'))]=v;}
+  out[+r.getAttribute('r')-1]=arr;}
+ return Array.from(out,r=>r||[]);
+}
+async function readXlsx(buf){
+ const get=await unzip(buf);
+ const sst=await get('xl/sharedStrings.xml');let strs=[];
+ if(sst)strs=[...parseXml(sst).getElementsByTagName('si')].map(si=>[...si.getElementsByTagName('t')].map(t=>t.textContent).join(''));
+ const wb=parseXml(await get('xl/workbook.xml')),rels=parseXml(await get('xl/_rels/workbook.xml.rels'));
+ const target={};for(const r of rels.getElementsByTagName('Relationship'))target[r.getAttribute('Id')]=r.getAttribute('Target');
+ const out=[];
+ for(const s of wb.getElementsByTagName('sheet')){
+  let t=target[s.getAttribute('r:id')]||target[s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships','id')];
+  if(!t)continue;t=t.replace(/^\//,'');if(!t.startsWith('xl/'))t='xl/'+t;
+  const x=await get(t);if(x)out.push({name:s.getAttribute('name'),rows:parseSheet(x,strs)});}
+ return out;
+}
+function readCsv(text){
+ text=text.replace(/^\uFEFF/,'');
+ const first=text.split(/\r?\n/)[0]||'';
+ const d=[',',';','\t'].map(c=>[c,first.split(c).length]).sort((a,b)=>b[1]-a[1])[0][0];
+ const rows=[];let row=[],f='',q=false;
+ for(let i=0;i<text.length;i++){const ch=text[i];
+  if(q){if(ch==='"'){if(text[i+1]==='"'){f+='"';i++;}else q=false;}else f+=ch;}
+  else if(ch==='"')q=true;else if(ch===d){row.push(f);f='';}
+  else if(ch==='\n'||ch==='\r'){if(ch==='\r'&&text[i+1]==='\n')i++;row.push(f);rows.push(row);row=[];f='';}
+  else f+=ch;}
+ if(f!==''||row.length){row.push(f);rows.push(row);}
+ return [{name:'CSV',rows}];
+}
+
+/* ---------- state ---------- */
+let sheets=[],cur=null,filters=[],model=null,detailKey=null;
+const nonEmpty=r=>r&&r.some(x=>x!==undefined&&String(x).trim()!=='');
+function headerRow(rows){for(let i=0;i<Math.min(rows.length,20);i++){if((rows[i]||[]).filter(x=>x!==undefined&&String(x).trim()!=='').length>=2)return i;}return 0;}
+const ID_RE=/(^|\W)(id|key|ref|number|no\.?|req\w*)(\W|$)|req.*id|ticket|item/i,CAT_RE1=/subsystem|categor|alloc/i,CAT_RE=/team|owner|component|module|supplier|discipline|assign|group|area/i,FLT_RE=/applicable stage|stage|status|phase|priority|level/i;
+function analyse(sh){
+ const hi=headerRow(sh.rows),hdr=sh.rows[hi]||[];
+ const cols=[];for(let i=0;i<hdr.length;i++)if(hdr[i]!==undefined&&String(hdr[i]).trim()!=='')cols.push({i,name:String(hdr[i]).trim()});
+ const idc=cols.find(c=>ID_RE.test(c.name)),catc=[CAT_RE1,CAT_RE].map(re=>cols.find(c=>re.test(c.name)&&c!==idc)).find(Boolean),fc=[/applicable stage/i,/stage|phase/i,/status|priority|level/i].map(re=>cols.find(c=>re.test(c.name)&&c!==catc&&c!==idc)).find(Boolean);
+ sh.hi=hi;sh.cols=cols;sh.body=sh.rows.slice(hi+1);sh.guess={id:idc?idc.i:(cols[0]||{}).i,cat:catc?catc.i:(cols[1]||{}).i,flt:fc?fc.i:null};
+ sh.score=(idc?1:0)+(catc?2:0)+sh.body.length/1e7;return sh;
+}
+function setStatus(t,err){$('status').textContent=t;$('status').className=err?'err':'';}
+
+async function loadFile(file){
+ setStatus('Reading…');
+ try{
+  sheets=/\.xlsx$/i.test(file.name)?await readXlsx(await file.arrayBuffer()):readCsv(await file.text());
+  sheets=sheets.filter(s=>s.rows.length>1).map(analyse);
+  if(!sheets.length)throw new Error('No data found in the file');
+  const best=sheets.reduce((a,b)=>b.score>a.score?b:a);
+  $('sheet').innerHTML=sheets.map((s,i)=>`<option value="${i}">${esc(s.name)} (${s.body.length} rows)</option>`).join('');
+  $('sheet').disabled=sheets.length<2;$('sheet').value=sheets.indexOf(best);
+  useSheet(best,true);
+ }catch(e){setStatus('Error: '+e.message,true);}
+}
+function saved(){try{return JSON.parse(localStorage.getItem('ovm')||'{}');}catch(e){return{};}}
+function save(){try{localStorage.setItem('ovm',JSON.stringify({id:colNameOf($('cid').value),cat:colNameOf($('ccat').value),sep:$('sep').value,sepc:$('sepc').value,lbl:$('lbl').value,fold:$('fold').checked}));}catch(e){}}
+const colNameOf=i=>{const c=cur&&cur.cols.find(c=>c.i==i);return c?c.name:'';};
+function useSheet(sh,fromFile){
+ cur=sh;const st=saved();const opts=cur.cols.map(c=>`<option value="${c.i}">${esc(c.name)} (${colName(c.i)})</option>`).join('');
+ $('cid').innerHTML=opts;$('ccat').innerHTML=opts;
+ const byName=n=>{const c=cur.cols.find(c=>c.name===n);return c?c.i:null;};
+ const idv=byName(st.id),catv=byName(st.cat);
+ $('cid').value=idv!==null?idv:cur.guess.id;$('ccat').value=catv!==null?catv:cur.guess.cat;
+ if(st.sep)$('sep').value=st.sep;if(st.sepc)$('sepc').value=st.sepc;if(st.lbl)$('lbl').value=st.lbl;if(st.fold!==undefined)$('fold').checked=st.fold;
+ $('sepc').hidden=$('sep').value!=='custom';
+ $('addf').innerHTML='<option value="">+ add filter column…</option>'+opts;
+ filters=[];if(cur.guess.flt!==null)addFilter(cur.guess.flt,true);
+ ['cfg','flt','vw'].forEach(i=>$(i).hidden=false);
+ setStatus(`Using sheet "${cur.name}", header on row ${cur.hi+1}, ${cur.body.length} data rows.`);
+ $('sel').dataset.keep='';recalc(true);
+}
+function addFilter(col,nonBlankOnly){
+ if(filters.some(f=>f.col==col))return;
+ const cnt=new Map();for(const r of cur.body){if(!nonEmpty(r))continue;const v=String(r[col]===undefined?'':r[col]).trim();cnt.set(v,(cnt.get(v)||0)+1);}
+ const all=[...cnt.entries()].sort((a,b)=>a[0]===''?1:b[0]===''?-1:a[0].localeCompare(b[0],undefined,{numeric:true}));
+ filters.push({col:+col,name:colNameOf(col),all,allowed:new Set(all.map(x=>x[0]).filter(v=>!(nonBlankOnly&&v==='')))});
+ renderFilters();
+}
+function renderFilters(){
+ $('fchips').innerHTML=filters.map((f,i)=>`<fieldset data-f="${i}"><legend>${esc(f.name)} <a data-act="all">all</a><a data-act="none">none</a><a data-act="rm">✕ remove</a></legend>`+
+  f.all.slice(0,300).map(([v,n],j)=>`<label><input type="checkbox" data-j="${j}"${f.allowed.has(v)?' checked':''}> ${v===''?'(blank)':esc(v)} <small>(${n})</small></label>`).join('')+'</fieldset>').join('');
+}
+$('fchips').onchange=e=>{const fs=e.target.closest('fieldset');if(!fs)return;const f=filters[+fs.dataset.f],v=f.all[+e.target.dataset.j][0];e.target.checked?f.allowed.add(v):f.allowed.delete(v);recalc();};
+$('fchips').onclick=e=>{const a=e.target.dataset.act;if(!a)return;const i=+e.target.closest('fieldset').dataset.f,f=filters[i];
+ if(a==='rm')filters.splice(i,1);else f.allowed=new Set(a==='all'?f.all.map(x=>x[0]):[]);renderFilters();recalc();};
+$('addf').onchange=e=>{if(e.target.value!==''){addFilter(e.target.value,false);recalc();}e.target.value='';};
+
+/* ---------- model ---------- */
+function sepRegex(){
+ const v=$('sep').value;
+ if(v==='nl')return /[\r\n]+/;if(v==='comma')return /,/;if(v==='semi')return /;/;if(v==='slash')return /\//;if(v==='pipe')return /\|/;
+ if(v==='custom'){const c=$('sepc').value;return c?new RegExp(c.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')):/[\r\n]+/;}
+ return /[\r\n;|,]+/;
+}
+function compute(){
+ const idc=+$('cid').value,catc=+$('ccat').value,fold=$('fold').checked,re=sepRegex();
+ const canon=new Map(),spell=new Map(),items=[],unassigned=[],idCount=new Map();let total=0,passed=0;
+ cur.body.forEach((r,i)=>{
+  if(!nonEmpty(r))return;total++;
+  for(const f of filters){if(!f.allowed.has(String(r[f.col]===undefined?'':r[f.col]).trim()))return;}
+  passed++;
+  const rowNo=cur.hi+2+i,idv=String(r[idc]===undefined?'':r[idc]).trim()||('row '+rowNo);
+  idCount.set(idv,(idCount.get(idv)||0)+1);
+  const subs=[],seen=new Set();
+  for(const raw of String(r[catc]===undefined?'':r[catc]).split(re)){
+   const s=raw.trim();if(!s)continue;const key=fold?s.toLowerCase().replace(/\s+/g,' '):s;
+   if(!canon.has(key)){canon.set(key,fold?s.replace(/\s+/g,' '):s);spell.set(key,new Set());}
+   spell.get(key).add(s);if(!seen.has(key)){seen.add(key);subs.push(canon.get(key));}}
+  (subs.length?items:unassigned).push({id:idv,subs});
+ });
+ const names=[...new Set(items.flatMap(i=>i.subs))].sort((a,b)=>a.localeCompare(b));
+ const m={},tot={},only={};names.forEach(a=>{m[a]={};names.forEach(b=>m[a][b]=0);tot[a]=0;only[a]=0;});
+ for(const it of items){for(const a of it.subs){tot[a]++;for(const b of it.subs)if(a!==b)m[a][b]++;}if(it.subs.length===1){only[it.subs[0]]++;}}
+ names.forEach(a=>m[a][a]=only[a]);
+ const dupIds=[...idCount.entries()].filter(e=>e[1]>1).map(e=>e[0]);
+ const variants=[...spell.entries()].filter(e=>e[1].size>1).map(e=>[...e[1]]);
+ const rare=names.filter(n=>tot[n]<=2);
+ return{names,m,tot,only,items,unassigned,total,passed,dupIds,variants,rare};
+}
+function recalc(initial){
+ if(!cur)return;save();$('sepc').hidden=$('sep').value!=='custom';
+ model=compute();const keep=$('sel').value;
+ $('sel').innerHTML='<option value="">(All categories)</option>'+model.names.map(n=>`<option>${esc(n)}</option>`).join('');
+ if(model.names.includes(keep))$('sel').value=keep;
+ detailKey=null;$('detail').hidden=true;render();
+}
+const label=()=>$('lbl').value.trim()||'Category';
+
+/* ---------- rendering ---------- */
+function orderFor(X){return X?[X,...model.names.filter(n=>n!==X)]:[...model.names].sort((a,b)=>model.tot[b]-model.tot[a]||a.localeCompare(b));}
+function tableHtml(X,mode,interactive){
+ const {m,tot,only}=model,order=orderFor(X);
+ let max=1;if(mode==='count'){for(const a of order)for(const b of order)if(a!==b&&m[a][b]>max)max=m[a][b];}
+ const attr=(a,b)=>interactive?` data-a="${esc(a)}" data-b="${esc(b)}"`:'';
+ let h=`<table class="m"><thead><tr><th class="r">${esc(label())}</th>`+order.map(n=>`<th class="${n===X?'x':''}">${esc(n)}</th>`).join('')+'<th class="tot">Total</th></tr></thead><tbody>';
+ for(const a of order){
+  h+=`<tr><th class="r ${a===X?'x':''}">${esc(a)}</th>`;
+  for(const b of order){const v=m[a][b];
+   if(a===b){h+=`<td class="d"${attr(a,b)}>${v}</td>`;continue;}
+   const frac=mode==='pct'?(tot[a]?v/tot[a]:0):v/max,txt=mode==='pct'?(v?Math.round(100*v/tot[a])+'%':'0'):v;
+   h+=`<td class="${v?'':'z'}" style="${v?`background:rgba(31,111,235,${(0.08+0.6*frac).toFixed(2)})`:''}"${attr(a,b)}>${txt}</td>`;}
+  h+=`<td class="tot"${attr(a,'*')}>${tot[a]}</td></tr>`;}
+ return h+'</tbody></table>';
+}
+function summaryHtml(X){
+ const{tot,only,items,unassigned,passed,total,names}=model;
+ if(X)return`<b>${esc(X)}</b>: ${tot[X]} items in total; <b>${only[X]}</b> allocated to ${esc(X)} only; ${tot[X]-only[X]} shared with other ${esc(label().toLowerCase())} values.`;
+ return`${items.length} items in ${names.length} ${esc(label().toLowerCase())} values (${passed} passed filters of ${total} rows${unassigned.length?`; ${unassigned.length} have no ${esc(label().toLowerCase())}`:''}).`;
+}
+function render(){
+ if(!model)return;const X=$('sel').value,mode=$('mode').value;
+ $('summary').innerHTML=summaryHtml(X);
+ $('out').innerHTML=model.names.length>250?'<i>'+model.names.length+' distinct values found - this looks like the wrong category column or separator. Please check the selections above.</i>':model.names.length?tableHtml(X,mode,true):'<i>No items match. Check the column choices and filters.</i>';
+ const q=[];const{unassigned,dupIds,variants,rare}=model;
+ q.push(`<p>${unassigned.length?`<span class="warn">⚠ ${unassigned.length} filtered item(s) have no ${esc(label().toLowerCase())} and are excluded from the matrix:</span> ${esc(unassigned.slice(0,40).map(u=>u.id).join(', '))}${unassigned.length>40?' …':''}`:'✔ Every filtered item has a '+esc(label().toLowerCase())+'.'}</p>`);
+ q.push(`<p>${dupIds.length?`<span class="warn">⚠ ${dupIds.length} duplicate item ID(s):</span> ${esc(dupIds.slice(0,40).join(', '))}`:'✔ No duplicate item IDs.'}</p>`);
+ q.push(`<p>${variants.length?`<span class="warn">ℹ Spelling variants merged (case/space):</span> ${esc(variants.slice(0,20).map(v=>v.join(' / ')).join('; '))}`:'✔ No case/spacing variants found.'}</p>`);
+ q.push(`<p>${rare.length?`<span class="warn">ℹ Values used by ≤2 items (possible typos):</span> ${esc(rare.map(n=>`${n} (${model.tot[n]})`).join(', '))}`:'✔ No rarely used values.'}</p>`);
+ $('qabody').innerHTML=q.join('');$('qa').hidden=false;
+}
+['sel','mode'].forEach(i=>$(i).onchange=render);
+['cid','ccat','sep','sepc','lbl','fold'].forEach(i=>{$(i).onchange=()=>recalc();});
+$('lbl').oninput=()=>{save();if(model)render();};
+$('sheet').onchange=e=>useSheet(sheets[+e.target.value]);
+$('file').onchange=e=>e.target.files[0]&&loadFile(e.target.files[0]);
+
+/* ---------- drill-down ---------- */
+function itemsFor(a,b){
+ const it=model.items;
+ if(b==='*')return it.filter(i=>i.subs.includes(a));
+ if(a===b)return it.filter(i=>i.subs.length===1&&i.subs[0]===a);
+ return it.filter(i=>i.subs.includes(a)&&i.subs.includes(b));
+}
+$('out').onclick=e=>{
+ const td=e.target.closest('td[data-a]');if(!td)return;
+ const a=td.dataset.a,b=td.dataset.b,list=itemsFor(a,b);
+ const title=b==='*'?`All items allocated to <b>${esc(a)}</b>`:a===b?`Items allocated to <b>${esc(a)}</b> only`:`Items shared by <b>${esc(a)}</b> and <b>${esc(b)}</b>`;
+ detailKey={a,b};
+ $('detail').hidden=false;
+ $('detail').innerHTML=`<div>${title} &ndash; ${list.length} item(s)</div><div class="ids">${list.length?list.map(i=>esc(i.id)+(b==='*'||b===a?'':'')).join('<br>'):'(none)'}</div>`+
+  `<button id="dcopy">Copy IDs</button> <button id="dcsv">Download list (CSV)</button> <button id="dclose">Close</button>`;
+ $('dcopy').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(list.map(i=>i.id).join('\n'));
+ $('dcsv').onclick=()=>download(csvOf([['Item ID',...[label()],'Number of '+label().toLowerCase()+' values'],...list.map(i=>[i.id,i.subs.join('; '),i.subs.length])]),`Items_${a}_${b==='*'?'all':b}.csv`,'text/csv');
+ $('dclose').onclick=()=>{$('detail').hidden=true;};
+ $('detail').scrollIntoView({block:'nearest'});
+};
+
+/* ---------- export ---------- */
+function download(data,name,type){const a=document.createElement('a');a.href=URL.createObjectURL(data instanceof Blob?data:new Blob([data],{type}));a.download=name;a.click();}
+const csvOf=rows=>rows.map(r=>r.map(c=>{c=String(c);return /[",\n\r]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c;}).join(',')).join('\r\n');
+function matrixRows(){const X=$('sel').value,order=orderFor(X);
+ return[[label(),...order,'Total'],...order.map(a=>[a,...order.map(b=>model.m[a][b]),model.tot[a]])];}
+$('bcsv').onclick=()=>{if(model)download(csvOf(matrixRows()),`Matrix_${$('sel').value||'all'}.csv`,'text/csv');};
+$('bhtml').onclick=()=>{
+ if(!model)return;const X=$('sel').value,mode=$('mode').value;
+ const act=filters.map(f=>`${esc(f.name)}: ${f.all.filter(x=>f.allowed.has(x[0])).map(x=>x[0]===''?'(blank)':esc(x[0])).join(', ')||'none'}`).join(' &middot; ')||'none';
+ const cards=X?`<div class="cards"><div class="card"><b>${model.tot[X]}</b><span>Total allocated to ${esc(X)}</span></div><div class="card"><b>${model.only[X]}</b><span>${esc(X)} only</span></div><div class="card"><b>${model.tot[X]-model.only[X]}</b><span>Shared with others</span></div></div>`
+  :`<div class="cards"><div class="card"><b>${model.items.length}</b><span>Items</span></div><div class="card"><b>${model.names.length}</b><span>${esc(label())} values</span></div></div>`;
+ const doc=`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Overlap matrix${X?' - '+esc(X):''}</title><style>${CSS}</style></head><body><h1>Overlap Matrix${X?' &ndash; '+esc(X):''}</h1>`+
+  `<div class="meta">Generated ${new Date().toLocaleString()} &middot; Filters &ndash; ${act}</div>${cards}${tableHtml(X,mode,false)}`+
+  `<div class="note"><b>How to read:</b> the yellow diagonal is the number of items allocated to that ${esc(label().toLowerCase())} <i>only</i>. Any other cell (row, column) is the number of items allocated to <i>both</i>${mode==='pct'?' (shown as % of the row\'s items)':''}. Total = all items allocated to the row's ${esc(label().toLowerCase())}.</div></body></html>`;
+ download(doc,`Matrix_${X||'all'}.html`,'text/html');};
+
+const crcT=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+const crc32=u=>{let c=0xFFFFFFFF;for(let i=0;i<u.length;i++)c=crcT[(c^u[i])&255]^(c>>>8);return(c^0xFFFFFFFF)>>>0;};
+function zipStore(files){
+ const enc=new TextEncoder(),parts=[],cen=[];let off=0;
+ for(const f of files){
+  const nm=enc.encode(f.name),d=enc.encode(f.data),crc=crc32(d);
+  const lh=new DataView(new ArrayBuffer(30));lh.setUint32(0,0x04034b50,true);lh.setUint16(4,20,true);lh.setUint16(6,0x0800,true);lh.setUint16(10,0,true);lh.setUint16(12,0x21,true);
+  lh.setUint32(14,crc,true);lh.setUint32(18,d.length,true);lh.setUint32(22,d.length,true);lh.setUint16(26,nm.length,true);
+  const ch=new DataView(new ArrayBuffer(46));ch.setUint32(0,0x02014b50,true);ch.setUint16(4,20,true);ch.setUint16(6,20,true);ch.setUint16(8,0x0800,true);ch.setUint16(14,0x21,true);
+  ch.setUint32(16,crc,true);ch.setUint32(20,d.length,true);ch.setUint32(24,d.length,true);ch.setUint16(28,nm.length,true);ch.setUint32(42,off,true);
+  parts.push(lh.buffer,nm,d);cen.push(ch.buffer,nm);off+=30+nm.length+d.length;}
+ let cs=0;cen.forEach(x=>cs+=x.byteLength);
+ const end=new DataView(new ArrayBuffer(22));end.setUint32(0,0x06054b50,true);end.setUint16(8,files.length,true);end.setUint16(10,files.length,true);end.setUint32(12,cs,true);end.setUint32(16,off,true);
+ return new Blob([...parts,...cen,end.buffer],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+}
+const xe=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'');
+function sheetXml(rows){return'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'+
+ rows.map((r,i)=>`<row r="${i+1}">`+r.map((c,j)=>{const ref=colName(j)+(i+1);return typeof c==='number'?`<c r="${ref}"><v>${c}</v></c>`:`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xe(c)}</t></is></c>`;}).join('')+'</row>').join('')+'</sheetData></worksheet>';}
+function buildXlsx(tabs){
+ const NS='xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+ return zipStore([
+  {name:'[Content_Types].xml',data:'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'+tabs.map((t,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')+'</Types>'},
+  {name:'_rels/.rels',data:'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'},
+  {name:'xl/workbook.xml',data:`<?xml version="1.0" encoding="UTF-8"?><workbook ${NS}><sheets>`+tabs.map((t,i)=>`<sheet name="${xe(t.name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('')+'</sheets></workbook>'},
+  {name:'xl/_rels/workbook.xml.rels',data:'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+tabs.map((t,i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('')+'</Relationships>'},
+  ...tabs.map((t,i)=>({name:`xl/worksheets/sheet${i+1}.xml`,data:sheetXml(t.rows)}))]);
+}
+$('bxlsx').onclick=()=>{if(!model)return;
+ download(buildXlsx([{name:'Matrix',rows:matrixRows()},{name:'Items',rows:[['Item ID',label(),'Number of values'],...model.items.map(i=>[i.id,i.subs.join('; '),i.subs.length])]}]),`Matrix_${$('sel').value||'all'}.xlsx`);};
+</script></body></html>
