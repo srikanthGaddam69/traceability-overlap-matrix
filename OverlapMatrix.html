@@ -24,14 +24,28 @@
  <span class="hint">Only items whose value is ticked are counted.</span>
  <div id="fchips"></div>
 </div>
+<div class="bar" id="cov" hidden>
+ <b>Coverage:</b>
+ <label>Covered if this column is filled: <select id="ccol"></select></label>
+ <label>or check against another RVTM: <input type="file" id="cfile" accept=".xlsx,.csv,.txt"></label>
+ <button id="cclr" hidden>Use the loaded file instead</button>
+ <span id="cother" hidden>
+  <label>ID column there: <select id="cid2"></select></label>
+  <label>Coverage column there: <select id="ccol2"></select></label>
+  <label>Only rows where <select id="csc"></select> = <input id="cscv" size="3" value="1"></label>
+ </span>
+ <span id="cstat" class="hint"></span>
+</div>
 <div class="bar" id="vw" hidden>
  <label>Focus: <select id="sel"></select></label>
  <label>Show: <select id="mode"><option value="count">Counts</option><option value="pct">% of row's items</option></select></label>
  <button id="bcsv">Export CSV</button><button id="bxlsx">Export Excel</button><button id="bhtml">Export HTML report</button>
+ <span id="covbtns" hidden><button id="bcovx">Coverage Excel (overall + each subsystem)</button><button id="bcovc">Coverage CSV (focus / overall)</button></span>
 </div>
 
 <div id="summary"></div>
 <div class="wrap" id="out"></div>
+<div id="covout" hidden></div>
 <div id="detail" hidden></div>
 <details id="qa" hidden><summary>Data quality checks</summary><div id="qabody"></div></details>
 <div class="note"><b>How to read:</b> the yellow diagonal = items allocated to that category <i>only</i>; any other cell (row, column) = items allocated to <i>both</i>; <b>Total</b> = all items allocated to the row's category. <b>Click any cell</b> to list the item IDs behind the number.</div>
@@ -62,6 +76,8 @@ details{margin:10px 0;font-size:13px}details summary{cursor:pointer;font-weight:
 .note{font-size:12px;color:#57606a;margin-top:10px;max-width:900px;line-height:1.5}
 .cards{display:flex;gap:14px;margin-bottom:22px}.card{border:1px solid #d0d7de;border-radius:8px;padding:12px 20px;min-width:140px;box-shadow:0 1px 2px #0001}
 .card b{display:block;font-size:28px;color:#0969da}.card span{font-size:12px;color:#57606a;text-transform:uppercase;letter-spacing:.04em}
+tr.cov td{background:#e3f6e8}tr.ncv td{background:#fde8e8}tr.cov td.tot,tr.ncv td.tot{background:#1f2328}h3{margin:18px 0 8px;font-size:15px}#covout{overflow:auto;margin-bottom:10px}
+th.g{background:#1a7f37!important}th.nb{background:#cf222e!important}
 .meta{color:#57606a;font-size:13px;margin-bottom:18px}@media print{body{margin:10px}.bar{display:none}}`;
 $('css').textContent=CSS;
 
@@ -76,8 +92,10 @@ async function unzip(buf){
   const method=v.getUint16(p+10,true),csz=v.getUint32(p+20,true),nl=v.getUint16(p+28,true),xl=v.getUint16(p+30,true),cl=v.getUint16(p+32,true),off=v.getUint32(p+42,true);
   const name=new TextDecoder().decode(u8.subarray(p+46,p+46+nl));
   const lnl=v.getUint16(off+26,true),lxl=v.getUint16(off+28,true),ds=off+30+lnl+lxl;
-  files[name]={method,data:u8.subarray(ds,ds+csz)};p+=46+nl+xl+cl;}
- return async name=>{const f=files[name];if(!f)return null;const d=f.method===0?f.data:await inflate(f.data);return new TextDecoder().decode(d);};
+  files[name]={method,usize:v.getUint32(p+24,true),data:u8.subarray(ds,ds+csz)};p+=46+nl+xl+cl;}
+ const get=async name=>{const f=files[name];if(!f)return null;const d=f.method===0?f.data:await inflate(f.data);return new TextDecoder().decode(d);};
+ get.size=name=>files[name]?files[name].usize:0;
+ return get;
 }
 const parseXml=s=>new DOMParser().parseFromString(s,'application/xml');
 const colIdx=ref=>{let n=0;for(const ch of ref.replace(/\d/g,''))n=n*26+ch.charCodeAt(0)-64;return n-1;};
@@ -103,6 +121,7 @@ async function readXlsx(buf){
  for(const s of wb.getElementsByTagName('sheet')){
   let t=target[s.getAttribute('r:id')]||target[s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships','id')];
   if(!t)continue;t=t.replace(/^\//,'');if(!t.startsWith('xl/'))t='xl/'+t;
+  if(get.size(t)>40e6)continue;
   const x=await get(t);if(x)out.push({name:s.getAttribute('name'),rows:parseSheet(x,strs)});}
  return out;
 }
@@ -121,14 +140,21 @@ function readCsv(text){
 }
 
 /* ---------- state ---------- */
-let sheets=[],cur=null,filters=[],model=null,detailKey=null;
+let sheets=[],cur=null,filters=[],model=null,detailKey=null,srcName='matrix',covSheet=null,covName='';
+const fbase=n=>String(n||'').replace(/\.[^.]+$/,'').replace(/[\\/:*?"<>|]+/g,'_').trim()||'matrix';
+const filled=v=>v!==undefined&&String(v).replace(/[\s|]+/g,'')!=='';
+const stat=list=>{const c=list.filter(i=>i.cov).length;return[list.length,c,list.length-c];};
+const stText=i=>i.cov?'Covered':'Not covered';
+function isFlag(sh,c){let n=0,z=0;for(const r of sh.body.slice(0,3000)){const v=r&&r[c]!==undefined?String(r[c]).trim():'';if(v==='')continue;n++;if(v==='0'||v==='1')z++;}return n>=5&&z>=0.95*n;}
 const nonEmpty=r=>r&&r.some(x=>x!==undefined&&String(x).trim()!=='');
 function headerRow(rows){for(let i=0;i<Math.min(rows.length,20);i++){if((rows[i]||[]).filter(x=>x!==undefined&&String(x).trim()!=='').length>=2)return i;}return 0;}
 const ID_RE=/(^|\W)(id|key|ref|number|no\.?|req\w*)(\W|$)|req.*id|ticket|item/i,CAT_RE1=/subsystem|categor|alloc/i,CAT_RE=/team|owner|component|module|supplier|discipline|assign|group|area/i,FLT_RE=/applicable stage|stage|status|phase|priority|level/i;
 function analyse(sh){
  const hi=headerRow(sh.rows),hdr=sh.rows[hi]||[];
- const cols=[];for(let i=0;i<hdr.length;i++)if(hdr[i]!==undefined&&String(hdr[i]).trim()!=='')cols.push({i,name:String(hdr[i]).trim()});
- const idc=cols.find(c=>ID_RE.test(c.name)),catc=[CAT_RE1,CAT_RE].map(re=>cols.find(c=>re.test(c.name)&&c!==idc)).find(Boolean),fc=[/applicable stage/i,/stage|phase/i,/status|priority|level/i].map(re=>cols.find(c=>re.test(c.name)&&c!==catc&&c!==idc)).find(Boolean);
+ const cols=[];const w=Math.max(hdr.length,...sh.rows.slice(hi+1,hi+60).map(r=>(r||[]).length));
+ for(let i=0;i<w;i++){const h=hdr[i]!==undefined?String(hdr[i]).trim():'';
+  if(h)cols.push({i,name:h});else if(sh.rows.slice(hi+1,hi+60).some(r=>r&&r[i]!==undefined&&String(r[i]).trim()!==''))cols.push({i,name:'(no header)'});}
+ const idc=cols.find(c=>ID_RE.test(c.name)),catc=[CAT_RE1,CAT_RE].map(re=>cols.find(c=>re.test(c.name)&&c!==idc)).find(Boolean),fc=[/applicable stage/i].map(re=>cols.find(c=>re.test(c.name)&&c!==catc&&c!==idc)).find(Boolean);
  sh.hi=hi;sh.cols=cols;sh.body=sh.rows.slice(hi+1);sh.guess={id:idc?idc.i:(cols[0]||{}).i,cat:catc?catc.i:(cols[1]||{}).i,flt:fc?fc.i:null};
  sh.score=(idc?1:0)+(catc?2:0)+sh.body.length/1e7;return sh;
 }
@@ -136,6 +162,7 @@ function setStatus(t,err){$('status').textContent=t;$('status').className=err?'e
 
 async function loadFile(file){
  setStatus('Reading…');
+ srcName=fbase(file.name);covSheet=null;['cother','cclr'].forEach(i=>$(i).hidden=true);$('ccol').disabled=false;$('cfile').value='';
  try{
   sheets=/\.xlsx$/i.test(file.name)?await readXlsx(await file.arrayBuffer()):readCsv(await file.text());
   sheets=sheets.filter(s=>s.rows.length>1).map(analyse);
@@ -147,7 +174,7 @@ async function loadFile(file){
  }catch(e){setStatus('Error: '+e.message,true);}
 }
 function saved(){try{return JSON.parse(localStorage.getItem('ovm')||'{}');}catch(e){return{};}}
-function save(){try{localStorage.setItem('ovm',JSON.stringify({id:colNameOf($('cid').value),cat:colNameOf($('ccat').value),sep:$('sep').value,sepc:$('sepc').value,lbl:$('lbl').value,fold:$('fold').checked}));}catch(e){}}
+function save(){try{localStorage.setItem('ovm',JSON.stringify({id:colNameOf($('cid').value),cat:colNameOf($('ccat').value),sep:$('sep').value,sepc:$('sepc').value,lbl:$('lbl').value,fold:$('fold').checked,cov:colNameOf($('ccol').value)}));}catch(e){}}
 const colNameOf=i=>{const c=cur&&cur.cols.find(c=>c.i==i);return c?c.name:'';};
 function useSheet(sh,fromFile){
  cur=sh;const st=saved();const opts=cur.cols.map(c=>`<option value="${c.i}">${esc(c.name)} (${colName(c.i)})</option>`).join('');
@@ -158,8 +185,11 @@ function useSheet(sh,fromFile){
  if(st.sep)$('sep').value=st.sep;if(st.sepc)$('sepc').value=st.sepc;if(st.lbl)$('lbl').value=st.lbl;if(st.fold!==undefined)$('fold').checked=st.fold;
  $('sepc').hidden=$('sep').value!=='custom';
  $('addf').innerHTML='<option value="">+ add filter column…</option>'+opts;
+ $('ccol').innerHTML='<option value="">(off)</option>'+opts;const cvv=byName(st.cov),stc=cur.cols.find(c=>/status/i.test(c.name));$('ccol').value=cvv!==null&&st.cov?cvv:(stc?stc.i:'');
  filters=[];if(cur.guess.flt!==null)addFilter(cur.guess.flt,true);
- ['cfg','flt','vw'].forEach(i=>$(i).hidden=false);
+ const flag=cur.cols.find(c=>c.name==='(no header)'&&isFlag(cur,c.i));
+ if(flag){addFilter(flag.i,false);const f=filters[filters.length-1];if(f.all.some(x=>x[0]==='1'))f.allowed=new Set(['1']);renderFilters();}
+ ['cfg','flt','cov','vw'].forEach(i=>$(i).hidden=false);
  setStatus(`Using sheet "${cur.name}", header on row ${cur.hi+1}, ${cur.body.length} data rows.`);
  $('sel').dataset.keep='';recalc(true);
 }
@@ -186,21 +216,33 @@ function sepRegex(){
  if(v==='custom'){const c=$('sepc').value;return c?new RegExp(c.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')):/[\r\n]+/;}
  return /[\r\n;|,]+/;
 }
+function covLookup(){
+ if(!covSheet)return null;
+ const ic=+$('cid2').value,cc=+$('ccol2').value,sc=$('csc').value,sv=$('cscv').value.trim(),map=new Map();
+ covSheet.body.forEach(r=>{if(!nonEmpty(r))return;const id=String(r[ic]===undefined?'':r[ic]).trim();if(!id)return;
+  const o={cov:filled(r[cc]),scope:sc===''||String(r[+sc]===undefined?'':r[+sc]).trim()===sv},p=map.get(id);
+  if(p){p.cov=p.cov||o.cov;p.scope=p.scope||o.scope;}else map.set(id,o);});
+ return map;
+}
 function compute(){
  const idc=+$('cid').value,catc=+$('ccat').value,fold=$('fold').checked,re=sepRegex();
+ const look=covLookup(),covOn=!!look||$('ccol').value!=='',ccv=+$('ccol').value;let missing=0,outScope=0;
  const canon=new Map(),spell=new Map(),items=[],unassigned=[],idCount=new Map();let total=0,passed=0;
  cur.body.forEach((r,i)=>{
   if(!nonEmpty(r))return;total++;
   for(const f of filters){if(!f.allowed.has(String(r[f.col]===undefined?'':r[f.col]).trim()))return;}
   passed++;
   const rowNo=cur.hi+2+i,idv=String(r[idc]===undefined?'':r[idc]).trim()||('row '+rowNo);
+  let cov=false;
+  if(look){const o=look.get(idv);if(!o)missing++;else if(!o.scope){outScope++;passed--;return;}else cov=o.cov;}
+  else if(covOn)cov=filled(r[ccv]);
   idCount.set(idv,(idCount.get(idv)||0)+1);
   const subs=[],seen=new Set();
   for(const raw of String(r[catc]===undefined?'':r[catc]).split(re)){
    const s=raw.trim();if(!s)continue;const key=fold?s.toLowerCase().replace(/\s+/g,' '):s;
    if(!canon.has(key)){canon.set(key,fold?s.replace(/\s+/g,' '):s);spell.set(key,new Set());}
    spell.get(key).add(s);if(!seen.has(key)){seen.add(key);subs.push(canon.get(key));}}
-  (subs.length?items:unassigned).push({id:idv,subs});
+  (subs.length?items:unassigned).push({id:idv,subs,cov});
  });
  const names=[...new Set(items.flatMap(i=>i.subs))].sort((a,b)=>a.localeCompare(b));
  const m={},tot={},only={};names.forEach(a=>{m[a]={};names.forEach(b=>m[a][b]=0);tot[a]=0;only[a]=0;});
@@ -209,7 +251,7 @@ function compute(){
  const dupIds=[...idCount.entries()].filter(e=>e[1]>1).map(e=>e[0]);
  const variants=[...spell.entries()].filter(e=>e[1].size>1).map(e=>[...e[1]]);
  const rare=names.filter(n=>tot[n]<=2);
- return{names,m,tot,only,items,unassigned,total,passed,dupIds,variants,rare};
+ return{names,m,tot,only,items,unassigned,total,passed,dupIds,variants,rare,covOn,missing,outScope};
 }
 function recalc(initial){
  if(!cur)return;save();$('sepc').hidden=$('sep').value!=='custom';
@@ -250,8 +292,54 @@ function render(){
  q.push(`<p>${dupIds.length?`<span class="warn">⚠ ${dupIds.length} duplicate item ID(s):</span> ${esc(dupIds.slice(0,40).join(', '))}`:'✔ No duplicate item IDs.'}</p>`);
  q.push(`<p>${variants.length?`<span class="warn">ℹ Spelling variants merged (case/space):</span> ${esc(variants.slice(0,20).map(v=>v.join(' / ')).join('; '))}`:'✔ No case/spacing variants found.'}</p>`);
  q.push(`<p>${rare.length?`<span class="warn">ℹ Values used by ≤2 items (possible typos):</span> ${esc(rare.map(n=>`${n} (${model.tot[n]})`).join(', '))}`:'✔ No rarely used values.'}</p>`);
- $('qabody').innerHTML=q.join('');$('qa').hidden=false;
+ $('qabody').innerHTML=q.join('');$('qa').hidden=false;renderCov(X);
 }
+const pc=(c,t)=>t?(100*c/t).toFixed(1)+'%':'-';
+function covData(X){
+ const {items,names}=model;
+ if(X){const order=orderFor(X),L=[...order.map(b=>itemsFor(X,b)),itemsFor(X,'*')].map(stat);
+  return{head:[X+' vs',...order,'Total'],rows:[['Total',...L.map(s=>s[0])],['Covered',...L.map(s=>s[1])],['Not covered',...L.map(s=>s[2])],['% covered',...L.map(s=>pc(s[1],s[0]))]],cls:['','cov','ncv','']};}
+ const row=(n,l)=>{const o=l.filter(i=>i.subs.length===1),s=l.filter(i=>i.subs.length>1),a=stat(l),b=stat(o),c=stat(s);return[n,a[0],b[0],b[1],b[2],c[0],c[1],c[2],a[1],a[2],pc(a[1],a[0])];};
+ return{head:[label(),'Total','Only','Only covered','Only not covered','Shared','Shared covered','Shared not covered','Covered','Not covered','% covered'],rows:[row('ALL ITEMS',items),...names.map(n=>row(n,items.filter(i=>i.subs.includes(n))))],cls:[]};
+}
+function covHtml(X){
+ const d=covData(X);
+ const note=(model.missing?`<p class="warn">⚠ ${model.missing} item(s) not found in the coverage file – counted as not covered.</p>`:'')+(model.outScope?`<p class="meta">${model.outScope} item(s) outside the scope value were excluded.</p>`:'');
+ return`<h3>Coverage${X?' – '+esc(X):''}</h3>`+note+`<table class="m"><thead><tr>${d.head.map((h,i)=>`<th class="${i?'':'r'}${h==='Covered'||h==='Only covered'||h==='Shared covered'?' g':h.includes('Not covered')||h==='Only not covered'||h==='Shared not covered'?' nb':''}">${esc(h)}</th>`).join('')}</tr></thead><tbody>`+
+  d.rows.map((r,k)=>`<tr class="${d.cls[k]||''}">`+r.map((v,i)=>i?`<td>${v}</td>`:`<th class="r">${esc(v)}</th>`).join('')+'</tr>').join('')+'</tbody></table>';
+}
+function renderCov(X){
+ $('covout').hidden=!model.covOn;$('covbtns').hidden=!model.covOn;
+ if(model.covOn){$('covout').innerHTML=covHtml(X);const s=stat(model.items);$('cstat').textContent=`${s[1]} covered / ${s[2]} not covered of ${s[0]}`;}else $('cstat').textContent='';
+}
+function itemRows(list,X){
+ return[['Item ID',label(),'Allocation','Status'],...list.map(i=>[i.id,i.subs.join('; '),i.subs.length===1?'Only':'Shared',stText(i)])];
+}
+const safe=s=>String(s).replace(/[\\/:*?"<>|\s]+/g,'_');
+const covBase=()=>covSheet?covName:srcName;
+function covTabs(){
+ const d=covData(''),names=[],used=new Set(),nm=n=>{let b=String(n).replace(/[\[\]:*?\/\\]/g,'_').slice(0,31),k=b,i=2;while(used.has(k.toLowerCase())){k=b.slice(0,28)+'_'+i++;}used.add(k.toLowerCase());return k;};
+ const tabs=[{name:nm('Summary'),rows:[d.head,...d.rows]},{name:nm('All items'),rows:itemRows(model.items)}];
+ for(const n of model.names)tabs.push({name:nm(n),rows:itemRows(itemsFor(n,'*'))});
+ return tabs;
+}
+$('bcovx').onclick=()=>{if(model&&model.covOn)download(buildXlsx(covTabs()),`${covBase()}_Coverage_all_subsystems.xlsx`);};
+$('bcovc').onclick=()=>{if(!model||!model.covOn)return;const X=$('sel').value;
+ download(csvOf(itemRows(X?itemsFor(X,'*'):model.items)),`${covBase()}_Coverage_${X?safe(X):'overall'}.csv`,'text/csv');};
+$('cclr').onclick=()=>{covSheet=null;['cother','cclr'].forEach(i=>$(i).hidden=true);$('ccol').disabled=false;$('cfile').value='';recalc();};
+$('cfile').onchange=async e=>{const f=e.target.files[0];if(!f)return;
+ try{
+  let sh=/\.xlsx$/i.test(f.name)?await readXlsx(await f.arrayBuffer()):readCsv(await f.text());
+  sh=sh.filter(s=>s.rows.length>1).map(analyse);if(!sh.length)throw new Error('No data found in the coverage file');
+  covSheet=sh.reduce((a,b)=>b.score>a.score?b:a);covName=fbase(f.name);
+  const o=covSheet.cols.map(c=>`<option value="${c.i}">${esc(c.name)} (${colName(c.i)})</option>`).join('');
+  $('cid2').innerHTML=o;$('ccol2').innerHTML=o;$('csc').innerHTML='<option value="">(no scope filter)</option>'+o;
+  $('cid2').value=covSheet.guess.id;
+  const st=covSheet.cols.find(c=>/status/i.test(c.name));$('ccol2').value=st?st.i:covSheet.cols[covSheet.cols.length-1].i;
+  const fl=covSheet.cols.find(c=>isFlag(covSheet,c.i));$('csc').value=fl?fl.i:'';
+  ['cother','cclr'].forEach(i=>$(i).hidden=false);$('ccol').disabled=true;recalc();
+ }catch(err){setStatus('Error: '+err.message,true);}};
+['ccol','cid2','ccol2','csc'].forEach(i=>$(i).onchange=()=>recalc());$('cscv').oninput=()=>recalc();
 ['sel','mode'].forEach(i=>$(i).onchange=render);
 ['cid','ccat','sep','sepc','lbl','fold'].forEach(i=>{$(i).onchange=()=>recalc();});
 $('lbl').oninput=()=>{save();if(model)render();};
@@ -271,10 +359,10 @@ $('out').onclick=e=>{
  const title=b==='*'?`All items allocated to <b>${esc(a)}</b>`:a===b?`Items allocated to <b>${esc(a)}</b> only`:`Items shared by <b>${esc(a)}</b> and <b>${esc(b)}</b>`;
  detailKey={a,b};
  $('detail').hidden=false;
- $('detail').innerHTML=`<div>${title} &ndash; ${list.length} item(s)</div><div class="ids">${list.length?list.map(i=>esc(i.id)+(b==='*'||b===a?'':'')).join('<br>'):'(none)'}</div>`+
+ $('detail').innerHTML=`<div>${title} &ndash; ${list.length} item(s)${model.covOn?` &ndash; ${list.filter(i=>i.cov).length} covered, ${list.filter(i=>!i.cov).length} not covered`:''}</div><div class="ids">${list.length?list.map(i=>esc(i.id)+(model.covOn?(i.cov?' ✔':' ✘'):'')).join('<br>'):'(none)'}</div>`+
   `<button id="dcopy">Copy IDs</button> <button id="dcsv">Download list (CSV)</button> <button id="dclose">Close</button>`;
  $('dcopy').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(list.map(i=>i.id).join('\n'));
- $('dcsv').onclick=()=>download(csvOf([['Item ID',...[label()],'Number of '+label().toLowerCase()+' values'],...list.map(i=>[i.id,i.subs.join('; '),i.subs.length])]),`Items_${a}_${b==='*'?'all':b}.csv`,'text/csv');
+ $('dcsv').onclick=()=>download(csvOf([['Item ID',label(),'Number of '+label().toLowerCase()+' values',...(model.covOn?['Status']:[])],...list.map(i=>[i.id,i.subs.join('; '),i.subs.length,...(model.covOn?[stText(i)]:[])])]),`${srcName}_Items_${safe(a)}_${b==='*'?'all':a===b?'only':safe(b)}.csv`,'text/csv');
  $('dclose').onclick=()=>{$('detail').hidden=true;};
  $('detail').scrollIntoView({block:'nearest'});
 };
@@ -284,16 +372,16 @@ function download(data,name,type){const a=document.createElement('a');a.href=URL
 const csvOf=rows=>rows.map(r=>r.map(c=>{c=String(c);return /[",\n\r]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c;}).join(',')).join('\r\n');
 function matrixRows(){const X=$('sel').value,order=orderFor(X);
  return[[label(),...order,'Total'],...order.map(a=>[a,...order.map(b=>model.m[a][b]),model.tot[a]])];}
-$('bcsv').onclick=()=>{if(model)download(csvOf(matrixRows()),`Matrix_${$('sel').value||'all'}.csv`,'text/csv');};
+$('bcsv').onclick=()=>{if(model)download(csvOf(matrixRows()),`${srcName}_Matrix_${safe($('sel').value||'all')}.csv`,'text/csv');};
 $('bhtml').onclick=()=>{
  if(!model)return;const X=$('sel').value,mode=$('mode').value;
  const act=filters.map(f=>`${esc(f.name)}: ${f.all.filter(x=>f.allowed.has(x[0])).map(x=>x[0]===''?'(blank)':esc(x[0])).join(', ')||'none'}`).join(' &middot; ')||'none';
  const cards=X?`<div class="cards"><div class="card"><b>${model.tot[X]}</b><span>Total allocated to ${esc(X)}</span></div><div class="card"><b>${model.only[X]}</b><span>${esc(X)} only</span></div><div class="card"><b>${model.tot[X]-model.only[X]}</b><span>Shared with others</span></div></div>`
   :`<div class="cards"><div class="card"><b>${model.items.length}</b><span>Items</span></div><div class="card"><b>${model.names.length}</b><span>${esc(label())} values</span></div></div>`;
  const doc=`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Overlap matrix${X?' - '+esc(X):''}</title><style>${CSS}</style></head><body><h1>Overlap Matrix${X?' &ndash; '+esc(X):''}</h1>`+
-  `<div class="meta">Generated ${new Date().toLocaleString()} &middot; Filters &ndash; ${act}</div>${cards}${tableHtml(X,mode,false)}`+
+  `<div class="meta">Generated ${new Date().toLocaleString()} &middot; Source: ${esc(srcName)}${covSheet?' &middot; Coverage: '+esc(covName):''} &middot; Filters &ndash; ${act}</div>${cards}${tableHtml(X,mode,false)}${model.covOn?covHtml(X):''}`+
   `<div class="note"><b>How to read:</b> the yellow diagonal is the number of items allocated to that ${esc(label().toLowerCase())} <i>only</i>. Any other cell (row, column) is the number of items allocated to <i>both</i>${mode==='pct'?' (shown as % of the row\'s items)':''}. Total = all items allocated to the row's ${esc(label().toLowerCase())}.</div></body></html>`;
- download(doc,`Matrix_${X||'all'}.html`,'text/html');};
+ download(doc,`${srcName}_Matrix_${safe(X||'all')}.html`,'text/html');};
 
 const crcT=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
 const crc32=u=>{let c=0xFFFFFFFF;for(let i=0;i<u.length;i++)c=crcT[(c^u[i])&255]^(c>>>8);return(c^0xFFFFFFFF)>>>0;};
@@ -323,5 +411,5 @@ function buildXlsx(tabs){
   ...tabs.map((t,i)=>({name:`xl/worksheets/sheet${i+1}.xml`,data:sheetXml(t.rows)}))]);
 }
 $('bxlsx').onclick=()=>{if(!model)return;
- download(buildXlsx([{name:'Matrix',rows:matrixRows()},{name:'Items',rows:[['Item ID',label(),'Number of values'],...model.items.map(i=>[i.id,i.subs.join('; '),i.subs.length])]}]),`Matrix_${$('sel').value||'all'}.xlsx`);};
+ download(buildXlsx([{name:'Matrix',rows:matrixRows()},{name:'Items',rows:model.covOn?itemRows(model.items):[['Item ID',label(),'Number of values'],...model.items.map(i=>[i.id,i.subs.join('; '),i.subs.length])]}]),`${srcName}_Matrix_${safe($('sel').value||'all')}.xlsx`);};
 </script></body></html>
